@@ -20,10 +20,15 @@ import (
 )
 
 // The fixture is started once for this package. If it cannot start, the run fails. Nothing here skips.
+//
+// The baselines are established before any test runs, so no test depends on another test having run first. TestMain
+// observes that the fixture database is uninitialized, initializes the registry once, and captures the witness and the
+// grant state. After every test has run, TestMain reads both back and fails the run if either has changed.
 var (
 	fixture        *integration.Fixture
 	witnessAtStart string
 	grantAtInit    string
+	freshAtStart   bool
 )
 
 func TestMain(m *testing.M) {
@@ -35,12 +40,84 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	fixture = f
-	code := m.Run()
+	code := 1
+	if err := prepareRegistry(); err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: registry preparation: %v\n", err)
+	} else {
+		code = m.Run()
+		if err := checkBaselinesAfterRun(); err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL: read-back after the tests: %v\n", err)
+			code = 1
+		}
+	}
 	if err := f.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "FAIL: fixture teardown: %v\n", err)
 		code = 1
 	}
 	os.Exit(code)
+}
+
+// prepareRegistry establishes the baselines. A freshly started fixture has no registry, so the first Open must be
+// refused as a configuration error. Init then creates the registry, and the witness and the grant state are captured
+// at that point.
+func prepareRegistry() error {
+	ctx := context.Background()
+	if _, err := Open(ctx, settingsFor(integration.AppRole, integration.Database)); codeOf(err) != CodeConfiguration {
+		return fmt.Errorf("the fixture database was not uninitialized: Open before Init gave code %q (err %v), want %q",
+			codeOf(err), err, CodeConfiguration)
+	}
+	freshAtStart = true
+	w, err := fixture.WitnessToken(ctx)
+	if err != nil {
+		return err
+	}
+	witnessAtStart = w
+	if err := Init(ctx, settingsFor(integration.SetupRole, integration.Database), integration.SetupRole, integration.AppRole); err != nil {
+		return fmt.Errorf("Init: %w", err)
+	}
+	for i := 0; i < 2; i++ {
+		r, err := Open(ctx, settingsFor(integration.AppRole, integration.Database))
+		if err != nil {
+			return fmt.Errorf("reopen %d: %w", i+1, err)
+		}
+		if err := r.Close(ctx); err != nil {
+			return fmt.Errorf("close after reopen %d: %w", i+1, err)
+		}
+	}
+	grantAtInit, err = currentGrantState()
+	return err
+}
+
+// checkBaselinesAfterRun reads the witness and the grant state back after every test has run, and compares them with
+// the baselines captured before the run.
+func checkBaselinesAfterRun() error {
+	ctx := context.Background()
+	witness, err := fixture.WitnessToken(ctx)
+	if err != nil {
+		return err
+	}
+	if want := "witness-" + fixture.RunID; witness != want || witnessAtStart != want {
+		return fmt.Errorf("witness read-back %q, start %q, want %q", witness, witnessAtStart, want)
+	}
+	now, err := currentGrantState()
+	if err != nil {
+		return err
+	}
+	if now != grantAtInit {
+		return fmt.Errorf("grant state changed during the run:\nat Init %s\nnow     %s", grantAtInit, now)
+	}
+	return nil
+}
+
+// currentGrantState reads the grant state as the fixture superuser. It needs no testing.T.
+func currentGrantState() (string, error) {
+	ctx := context.Background()
+	c, err := fixture.Dial(ctx, integration.SuperUser, integration.Database)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = c.Close(ctx) }()
+	return grantStateOf(ctx, c)
 }
 
 func settingsFor(role, database string) Settings {
@@ -108,14 +185,20 @@ func tableState(t *testing.T, c *pgx.Conn) string {
 // grantState summarizes the access-control lists of the registry objects.
 func grantState(t *testing.T, c *pgx.Conn) string {
 	t.Helper()
+	s, err := grantStateOf(context.Background(), c)
+	must(t, err)
+	return s
+}
+
+// grantStateOf is grantState for callers that have no testing.T, such as TestMain.
+func grantStateOf(ctx context.Context, c *pgx.Conn) (string, error) {
 	var s string
-	err := c.QueryRow(context.Background(), `
+	err := c.QueryRow(ctx, `
 		SELECT COALESCE(string_agg(c.relname || ':' || COALESCE(c.relacl::text, ''), ',' ORDER BY c.relname), '')
 		       || '|schema:' || COALESCE((SELECT nspacl::text FROM pg_namespace WHERE nspname = 'tlsbeacon'), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'tlsbeacon'`).Scan(&s)
-	must(t, err)
-	return s
+	return s, err
 }
 
 const insertEndpoint = `
@@ -136,21 +219,23 @@ func countEndpoint(t *testing.T, c *pgx.Conn, registration string) int {
 	return n
 }
 
-// TestFreshInitThenReopen: a fresh Init under the setup role, then Open under the application role, which
-// verifies the marker. It also records the witness and the grant state that later tests compare against.
+// TestFreshInitThenReopen: the registry was initialized from an uninitialized fixture database before any test ran.
+// TestMain observed that the database was uninitialized first (see prepareRegistry). This test proves that the
+// observation was made, that the registry reopens under the application role, and that the grant state is still the
+// one that Init produced.
 func TestFreshInitThenReopen(t *testing.T) {
+	if !freshAtStart {
+		t.Fatal("the fixture database was not observed as uninitialized before Init")
+	}
 	ctx := context.Background()
-	w, err := fixture.WitnessToken(ctx)
-	must(t, err)
-	witnessAtStart = w
-
-	must(t, Init(ctx, settingsFor(integration.SetupRole, integration.Database), integration.SetupRole, integration.AppRole))
 	for i := 0; i < 2; i++ {
 		r, err := Open(ctx, settingsFor(integration.AppRole, integration.Database))
 		must(t, err)
 		must(t, r.Close(ctx))
 	}
-	grantAtInit = grantState(t, superConn(t, integration.Database))
+	if now := grantState(t, superConn(t, integration.Database)); now != grantAtInit {
+		t.Fatalf("grant state after reopen differs from the state at Init:\nat Init %s\nnow     %s", grantAtInit, now)
+	}
 }
 
 // TestMissingMarkerIsConfigurationErrorNotEmptyRegistry: a database with no registry is refused, and no registry

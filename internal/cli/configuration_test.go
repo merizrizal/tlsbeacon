@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"net"
@@ -1068,10 +1069,12 @@ func TestConfigurationSourceImportsNoTargetActivity(t *testing.T) {
 }
 
 // TestProductionSourceHasNoSelectorOutsideTheTaggedFile: the only assignment to the selection hook is in the file that
-// is compiled only with the integration tag.
+// is compiled only with the integration tag. Assignments are found in the syntax tree rather than by line pattern, so
+// an assignment inside a function body, such as an init function, is seen as well.
 func TestProductionSourceHasNoSelectorOutsideTheTaggedFile(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	must(t, err)
+	taggedAssignments := 0
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -1079,13 +1082,40 @@ func TestProductionSourceHasNoSelectorOutsideTheTaggedFile(t *testing.T) {
 		}
 		src, err := os.ReadFile(name)
 		must(t, err)
-		assigns := regexp.MustCompile(`(?m)^\s*selectedInstallation\s*=`).Match(src)
+		file, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+		must(t, err)
+		assigns := countSelectorAssignments(file)
 		tagged := bytes.HasPrefix(src, []byte("//go:build integration\n"))
-		if assigns && !tagged {
+		if assigns > 0 && !tagged {
 			t.Errorf("%s assigns selectedInstallation but is not compiled only with the integration tag", name)
+		}
+		if tagged {
+			taggedAssignments += assigns
 		}
 		if bytes.Contains(src, []byte("os.Getenv")) && !tagged {
 			t.Errorf("%s reads the environment but is not compiled only with the integration tag", name)
 		}
 	}
+	// Self-check: the detector must see the real assignment in the tagged file, or it could be blind to the pattern
+	// that the rule above guards.
+	if taggedAssignments == 0 {
+		t.Errorf("found no assignment to selectedInstallation in any integration-tagged file; the detector cannot be trusted")
+	}
+}
+
+// countSelectorAssignments counts the assignment statements in file whose left-hand side is the selection hook, in any
+// form of assignment.
+func countSelectorAssignments(file *ast.File) int {
+	n := 0
+	ast.Inspect(file, func(node ast.Node) bool {
+		if as, ok := node.(*ast.AssignStmt); ok {
+			for _, lhs := range as.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name == "selectedInstallation" {
+					n++
+				}
+			}
+		}
+		return true
+	})
+	return n
 }

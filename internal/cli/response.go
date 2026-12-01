@@ -309,8 +309,9 @@ func emit(jsonMode bool, res result, stdout, stderr io.Writer) int {
 		if err := writeAll(stdout, payload); err != nil {
 			diagnose(stderr, codeOutputError,
 				"could not write the result to standard output: "+quoteCause(err),
-				"The result was not delivered. Fix the standard output destination and rerun the command. "+
-					"If an earlier command may have changed configuration, read the current configuration back before repeating that change.")
+				"The result was not delivered, and the command may already have taken effect; "+
+					"before repeating any change, read the configuration back with `endpoint list`, `endpoint show <registration-id>`, `trust list --profile <id>` or `policy show`. "+
+					"Then fix the standard output destination.")
 			return exitFailure
 		}
 		return res.exit

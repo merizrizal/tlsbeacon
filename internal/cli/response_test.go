@@ -329,6 +329,7 @@ func TestStdoutWriteFailureIsExit2WithStderrDiagnostic(t *testing.T) {
 				if !strings.Contains(se.String(), "[output_error]") {
 					t.Errorf("stderr lacks the output_error diagnostic: %q", se.String())
 				}
+				assertReadBackGuidance(t, se.String())
 				if strings.Contains(se.String(), "schema_version") || strings.Contains(se.String(), "{") {
 					t.Errorf("stderr must not carry a JSON envelope: %q", se.String())
 				}
@@ -342,6 +343,7 @@ func TestStdoutWriteFailureIsExit2WithStderrDiagnostic(t *testing.T) {
 		if got := Run([]string{"help"}, w, &se); got != 2 || !strings.Contains(se.String(), "[output_error]") {
 			t.Fatalf("exit=%d stderr=%q", got, se.String())
 		}
+		assertReadBackGuidance(t, se.String())
 	})
 	t.Run("human failure does not touch stdout", func(t *testing.T) {
 		w := &errWriter{err: errors.New("never used")}
@@ -350,6 +352,19 @@ func TestStdoutWriteFailureIsExit2WithStderrDiagnostic(t *testing.T) {
 			t.Fatalf("exit=%d stdoutCalls=%d stderr=%q", got, w.calls, se.String())
 		}
 	})
+}
+
+// assertReadBackGuidance checks the output_error guidance for a result that could not be delivered. The command may
+// already have committed a change, so the guidance must never tell the operator to rerun it, and it must direct a
+// read-back before any repeated change.
+func assertReadBackGuidance(t *testing.T, stderr string) {
+	t.Helper()
+	if strings.Contains(strings.ToLower(stderr), "rerun") {
+		t.Errorf("output_error tells the operator to rerun a command that may have changed configuration: %q", stderr)
+	}
+	if !strings.Contains(stderr, "before repeating any change, read the configuration back") {
+		t.Errorf("output_error lacks read-back guidance before any repeated change: %q", stderr)
+	}
 }
 
 func TestOutputCauseIsEscapedAndBounded(t *testing.T) {

@@ -1104,8 +1104,11 @@ func TestOutputFailureAfterACommittedMutationIsExit2WithReadBackGuidance(t *test
 			args = append(args, "--json")
 		}
 		stderr, exit := runWithBrokenStdout(t, args...)
-		if exit != 2 || !strings.Contains(stderr, "[output_error]") || !strings.Contains(stderr, "read the current configuration back") {
+		if exit != 2 || !strings.Contains(stderr, "[output_error]") || !strings.Contains(stderr, "before repeating any change, read the configuration back") {
 			t.Fatalf("json=%v: exit=%d stderr=%q, want exit 2, output_error and read-back guidance", jsonMode, exit, stderr)
+		}
+		if strings.Contains(strings.ToLower(stderr), "rerun") {
+			t.Fatalf("json=%v: stderr tells the operator to rerun a command that committed a change: %q", jsonMode, stderr)
 		}
 		if strings.Contains(stderr, "schema_version") || strings.Contains(stderr, fixture.Password(integration.AppRole)) {
 			t.Fatalf("stderr carries an envelope or a password: %q", stderr)
@@ -1123,8 +1126,11 @@ func TestOutputFailureAfterACommittedMutationIsExit2WithReadBackGuidance(t *test
 		}
 	}
 	stderr, exit := runWithBrokenStdout(t, "policy", "set", "--deny-all", "--json")
-	if exit != 2 || !strings.Contains(stderr, "[output_error]") {
+	if exit != 2 || !strings.Contains(stderr, "[output_error]") || !strings.Contains(stderr, "before repeating any change, read the configuration back") {
 		t.Fatalf("policy set with a broken stdout: exit=%d stderr=%q", exit, stderr)
+	}
+	if strings.Contains(strings.ToLower(stderr), "rerun") {
+		t.Fatalf("policy set with a broken stdout tells the operator to rerun: %q", stderr)
 	}
 	if got := ok(t, "policy", "show"); got.Data["state"] != "active" {
 		t.Fatalf("the policy mutation was not committed: %v", got.Data)
