@@ -480,6 +480,14 @@ func rootSetDigest(roots [][]byte) [sha256.Size]byte {
 	return out
 }
 
+// RootSetDigestOf returns the root-set digest of roots under the same canonical
+// composition that Snapshot.RootSetDigest uses. For the same set of roots it
+// returns the value that a snapshot holding those roots reports. Order and
+// duplicates in the input do not change the result.
+func RootSetDigestOf(ders [][]byte) [sha256.Size]byte {
+	return rootSetDigest(canonicalRoots(ders))
+}
+
 func allASCIISpace(b []byte) bool {
 	for _, c := range b {
 		switch c {

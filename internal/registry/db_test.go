@@ -19,14 +19,15 @@ func codeOf(err error) Code {
 	return ""
 }
 
-func TestFormatVersionIsOne(t *testing.T) {
-	if FormatVersion != 1 {
-		t.Fatalf("FormatVersion = %d, want 1", FormatVersion)
+func TestFormatVersionIsThree(t *testing.T) {
+	if FormatVersion != 3 {
+		t.Fatalf("FormatVersion = %d, want 3", FormatVersion)
 	}
-	if err := checkFormatVersion(1); err != nil {
-		t.Fatalf("version 1 refused: %v", err)
+	if err := checkFormatVersion(3); err != nil {
+		t.Fatalf("version 3 refused: %v", err)
 	}
-	for _, v := range []int{0, 2, -1} {
+	// Versions 2 and older lack the endpoint revision timestamp, so they are refused rather than read partially.
+	for _, v := range []int{0, 1, 2, 4, -1} {
 		if got := codeOf(checkFormatVersion(v)); got != CodeConfiguration {
 			t.Fatalf("version %d: code %q, want %q", v, got, CodeConfiguration)
 		}

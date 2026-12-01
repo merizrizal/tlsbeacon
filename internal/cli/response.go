@@ -220,7 +220,7 @@ func dispatch(help bool, rest []string) result {
 			"missing or unknown subcommand for '"+fam.name+"'",
 			"Run 'tlsbeacon help' to list the subcommands of '"+fam.name+"'.")
 	}
-	return notImplemented(fam.name + " " + rest[1])
+	return runConfiguration(fam.name+" "+rest[1], rest[2:])
 }
 
 func failure(command, code, message, action string) result {
@@ -269,8 +269,7 @@ func helpText() string {
 	b.WriteString("  0  successful operation\n")
 	b.WriteString("  1  completed inspection with adverse findings\n")
 	b.WriteString("  2  execution failure\n")
-	b.WriteString("\nOnly help is available in this build. Every other command exits with status 2\n")
-	b.WriteString("without reading, connecting to or changing anything.\n")
+	b.WriteString("\n" + configurationHelp)
 	return b.String()
 }
 

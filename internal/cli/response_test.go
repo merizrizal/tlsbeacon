@@ -117,6 +117,12 @@ func TestCommandTableMatchesRequiredSurface(t *testing.T) {
 func TestEveryRequiredCommandFailsClosed(t *testing.T) {
 	for _, name := range requiredCommands {
 		words := strings.Fields(name)
+		// inspect has no behavior and keeps failing as not implemented. Every registry command has behavior, but
+		// with no installation selected it fails closed before it reads or opens anything.
+		wantCode, wantText := "configuration_error", "no installation is selected"
+		if name == "inspect" {
+			wantCode, wantText = "internal_error", "not implemented"
+		}
 		// Operands and options after the command are not interpreted yet; they
 		// must never turn an unimplemented command into anything but a failure.
 		variants := map[string][]string{
@@ -141,7 +147,7 @@ func TestEveryRequiredCommandFailsClosed(t *testing.T) {
 					if got.stdout != "" {
 						t.Errorf("%s: human failure wrote to stdout: %q", label, got.stdout)
 					}
-					if !strings.Contains(got.stderr, "[internal_error]") || !strings.Contains(got.stderr, "not implemented") {
+					if !strings.Contains(got.stderr, "["+wantCode+"]") || !strings.Contains(got.stderr, wantText) {
 						t.Errorf("%s: stderr lacks the failure diagnostic: %q", label, got.stderr)
 					}
 					continue
@@ -156,7 +162,7 @@ func TestEveryRequiredCommandFailsClosed(t *testing.T) {
 				if d.Outcome != "execution_failed" || !d.DataIsNull || d.ErrorIsNull {
 					t.Errorf("%s: outcome=%q dataNull=%v errorNull=%v; unimplemented must be execution_failed with null data", label, d.Outcome, d.DataIsNull, d.ErrorIsNull)
 				}
-				if d.Error["code"] != "internal_error" || !slices.Contains(wantStableCodes, d.Error["code"]) {
+				if d.Error["code"] != wantCode || !slices.Contains(wantStableCodes, d.Error["code"]) {
 					t.Errorf("%s: error code %q", label, d.Error["code"])
 				}
 				if d.Error["message"] == "" || d.Error["action"] == "" {
@@ -216,7 +222,7 @@ func TestHelp(t *testing.T) {
 				t.Errorf("%v: help lacks %q", args, f.synopsis)
 			}
 		}
-		for _, want := range []string{"--json", "Exit status", "Only help is available"} {
+		for _, want := range []string{"--json", "Exit status", "inspect is not available in this build"} {
 			if !strings.Contains(got.stdout, want) {
 				t.Errorf("%v: help lacks %q", args, want)
 			}
@@ -340,7 +346,7 @@ func TestStdoutWriteFailureIsExit2WithStderrDiagnostic(t *testing.T) {
 	t.Run("human failure does not touch stdout", func(t *testing.T) {
 		w := &errWriter{err: errors.New("never used")}
 		var se bytes.Buffer
-		if got := Run([]string{"endpoint", "list"}, w, &se); got != 2 || w.calls != 0 || !strings.Contains(se.String(), "[internal_error]") {
+		if got := Run([]string{"endpoint", "list"}, w, &se); got != 2 || w.calls != 0 || !strings.Contains(se.String(), "[configuration_error]") {
 			t.Fatalf("exit=%d stdoutCalls=%d stderr=%q", got, w.calls, se.String())
 		}
 	})

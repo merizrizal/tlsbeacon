@@ -163,8 +163,9 @@ func TestMissingMarkerIsConfigurationErrorNotEmptyRegistry(t *testing.T) {
 	}
 }
 
-// TestApplicationRoleCannotWriteOrAdminister: the runtime role has no DDL, no writes and no Init, and none of the
-// catalog attributes that would give it more.
+// TestApplicationRoleCannotWriteOrAdminister: the runtime role has no DDL, no update or delete of registry rows, no
+// truncation and no Init, and none of the catalog attributes that would give it more. Inserts into the trust, policy
+// and endpoint stores are granted and are tested in their own test files.
 func TestApplicationRoleCannotWriteOrAdminister(t *testing.T) {
 	ctx := context.Background()
 	r := mustOpen(t, integration.AppRole, integration.Database)
@@ -175,8 +176,18 @@ func TestApplicationRoleCannotWriteOrAdminister(t *testing.T) {
 		"UPDATE tlsbeacon.registry_format SET format_version = 2",
 		"UPDATE tlsbeacon.trust_versions SET source_mode = 'custom'",
 		"DELETE FROM tlsbeacon.policy_revisions",
-		"INSERT INTO tlsbeacon.trust_profiles (profile_id) VALUES ('intruder')",
+		"UPDATE tlsbeacon.trust_profiles SET profile_id = 'intruder'",
+		"DELETE FROM tlsbeacon.trust_profiles",
+		"DELETE FROM tlsbeacon.trust_versions",
 		"TRUNCATE tlsbeacon.trust_versions",
+		"TRUNCATE tlsbeacon.policy_revisions",
+		"UPDATE tlsbeacon.policy_revisions SET canonical_text = 'intruder'",
+		"UPDATE tlsbeacon.policy_active SET id = 2",
+		"DELETE FROM tlsbeacon.policy_active",
+		"TRUNCATE tlsbeacon.policy_active",
+		"UPDATE tlsbeacon.endpoint_configurations SET label = 'intruder'",
+		"DELETE FROM tlsbeacon.endpoint_configurations",
+		"TRUNCATE tlsbeacon.endpoint_configurations",
 	}
 	for _, stmt := range denied {
 		if _, err := r.conn.Exec(ctx, stmt); pgCode(err) != "42501" {
@@ -216,16 +227,19 @@ func TestUnsupportedMarkerIsConfigurationError(t *testing.T) {
 	ctx := context.Background()
 	must(t, Init(ctx, settingsFor(integration.SetupRole, integration.NegDatabase), integration.SetupRole, integration.AppRole))
 	sc := superConn(t, integration.NegDatabase)
-	_, err := sc.Exec(ctx, "UPDATE tlsbeacon.registry_format SET format_version = 2")
+	// Formats 1 and 2 are older and format 4 is unknown. All of them are refused, and none is upgraded.
+	for _, v := range []int{1, 2, 4} {
+		_, err := sc.Exec(ctx, "UPDATE tlsbeacon.registry_format SET format_version = $1", v)
+		must(t, err)
+		r, err := Open(ctx, settingsFor(integration.AppRole, integration.NegDatabase))
+		requireCode(t, err, CodeConfiguration)
+		if r != nil {
+			t.Fatalf("a registry was returned for unsupported format %d", v)
+		}
+	}
+	_, err := sc.Exec(ctx, "UPDATE tlsbeacon.registry_format SET format_version = $1", FormatVersion)
 	must(t, err)
 	r, err := Open(ctx, settingsFor(integration.AppRole, integration.NegDatabase))
-	requireCode(t, err, CodeConfiguration)
-	if r != nil {
-		t.Fatal("a registry was returned for an unsupported marker")
-	}
-	_, err = sc.Exec(ctx, "UPDATE tlsbeacon.registry_format SET format_version = 1")
-	must(t, err)
-	r, err = Open(ctx, settingsFor(integration.AppRole, integration.NegDatabase))
 	must(t, err)
 	must(t, r.Close(ctx))
 }
@@ -242,7 +256,7 @@ func TestInitRefusesExistingObjectsWithoutMarker(t *testing.T) {
 	if after := tableState(t, sc); after != before {
 		t.Fatalf("Init changed objects while refusing:\nbefore %s\nafter  %s", before, after)
 	}
-	_, err = sc.Exec(ctx, "INSERT INTO tlsbeacon.registry_format (id, format_version) VALUES (1, 1)")
+	_, err = sc.Exec(ctx, "INSERT INTO tlsbeacon.registry_format (id, format_version) VALUES (1, $1)", FormatVersion)
 	must(t, err)
 }
 

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"errors"
 	"go/parser"
 	"go/token"
@@ -832,6 +833,32 @@ func TestDocumentedTableMatchesTable(t *testing.T) {
 		}
 		if row[5] != "UNVERIFIED" && row[5] != "VERIFIED" {
 			t.Errorf("row %d verification status %q is not UNVERIFIED or VERIFIED", i+1, row[5])
+		}
+	}
+}
+
+// TestCanonicalTextMatchesDigest checks that the canonical text is exactly what the digest hashes, and that the zero
+// policy has neither text nor a digest.
+func TestCanonicalTextMatchesDigest(t *testing.T) {
+	var zero Policy
+	if got := zero.CanonicalText(); got != "" {
+		t.Fatalf("zero policy text = %q, want empty", got)
+	}
+	if zero.Digest() != ([32]byte{}) {
+		t.Fatal("zero policy digest is not the zero array")
+	}
+	policies := map[string]Policy{
+		"empty":     mustPolicy(t, nil),
+		"rule":      mustPolicy(t, []Rule{mustRule(t, RuleAllow, "8.8.8.0/24", ports443(), 0, "", "")}),
+		"extension": mustPolicy(t, nil, netip.MustParsePrefix("100.64.0.0/10")),
+	}
+	for name, p := range policies {
+		text := p.CanonicalText()
+		if text == "" {
+			t.Fatalf("%s: valid policy has empty canonical text", name)
+		}
+		if sha256.Sum256([]byte(text)) != p.Digest() {
+			t.Fatalf("%s: sha256(CanonicalText()) differs from Digest()", name)
 		}
 	}
 }

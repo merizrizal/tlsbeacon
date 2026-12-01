@@ -1,8 +1,8 @@
 // Package registry is the PostgreSQL configuration-storage boundary for TLSBeacon D1.
 //
 // It verifies the registry format marker on Open, initializes the registry under the setup role, and runs
-// transactions that report success only after COMMIT returns nil. It has no trust, policy, endpoint, probe or
-// CLI operations; those are outside this package.
+// transactions that report success only after COMMIT returns nil. Trust and policy persistence is in trust_policy.go,
+// endpoint configuration is in endpoints.go, and probe and CLI operations are outside this package.
 package registry
 
 import (
@@ -22,8 +22,9 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// FormatVersion is the only registry format this package accepts.
-const FormatVersion = 1
+// FormatVersion is the only registry format this package accepts. Version 3 adds the endpoint revision timestamp and the
+// endpoint kind checks. Versions 2 and older are refused, and nothing is upgraded.
+const FormatVersion = 3
 
 // registrySchema is the schema that holds the registry objects.
 const registrySchema = "tlsbeacon"
@@ -38,6 +39,10 @@ const (
 	CodeConfiguration Code = "configuration_error"
 	// CodeCommitOutcomeUnknown covers a COMMIT whose result is not known, for example after a lost connection.
 	CodeCommitOutcomeUnknown Code = "commit_outcome_unknown"
+	// CodeInvalidInput covers endpoint input that fails validation. Nothing is written.
+	CodeInvalidInput Code = "invalid_input"
+	// CodeNotFound covers an endpoint registration that does not exist. Nothing is written and no record is created.
+	CodeNotFound Code = "not_found"
 )
 
 // Error is a registry failure. Its text is the code only. The cause is available through Unwrap and is never
@@ -95,8 +100,8 @@ func Open(ctx context.Context, s Settings) (*Registry, error) {
 	return &Registry{conn: conn}, nil
 }
 
-// Init creates the registry objects in one transaction, grants the runtime role read-only access, and sets the
-// format marker. It runs only under the setup role: s.User must equal setupRole. Open never calls it.
+// Init creates the registry objects in one transaction, grants the runtime role only the access listed below,
+// and sets the format marker. It runs only under the setup role: s.User must equal setupRole. Open never calls it.
 // A compatible existing registry is a no-write success. An existing schema without a compatible marker is refused
 // with no changes.
 func Init(ctx context.Context, s Settings, setupRole, runtimeRole string) error {
@@ -135,6 +140,12 @@ func Init(ctx context.Context, s Settings, setupRole, runtimeRole string) error 
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + runtime,
 		"GRANT SELECT ON ALL TABLES IN SCHEMA " + schema + " TO " + runtime,
 		"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA " + schema + " FROM " + runtime,
+		// Trust versions and policy revisions are insert-only. The current-policy pointer takes an insert and may
+		// update its digest column only. Endpoint configuration revisions are insert-only as well.
+		"GRANT INSERT ON " + table("trust_profiles") + ", " + table("trust_versions") + ", " +
+			table("policy_revisions") + ", " + table("policy_active") + " TO " + runtime,
+		"GRANT UPDATE (digest_sha256) ON " + table("policy_active") + " TO " + runtime,
+		"GRANT INSERT ON " + table("endpoint_configurations") + " TO " + runtime,
 	}
 	for _, stmt := range grants {
 		if _, err := tx.Exec(ctx, stmt); err != nil {

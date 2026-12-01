@@ -30,7 +30,7 @@ var composeFile []byte
 
 // Names and the pinned image. The image is the digest the owner chose; the observed server version is checked by tests.
 const (
-	ProjectPrefix = "tlsbeacon-c7-"
+	ProjectPrefix = "tlsbeacon-"
 	Image         = "postgres@sha256:1018733457011bf88d81db98cf43aac6d5150afc18787dbe204771fedf80ff95"
 	Database      = "tlsbeacon_fixture"
 	NegDatabase   = "tlsbeacon_neg"
@@ -208,7 +208,7 @@ func (f *Fixture) start(ctx context.Context) error {
 		f.imageID = id
 	}
 
-	dir, err := os.MkdirTemp("", "tlsbeacon-c7-")
+	dir, err := os.MkdirTemp("", "tlsbeacon-")
 	if err != nil {
 		return err
 	}

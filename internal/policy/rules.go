@@ -397,6 +397,16 @@ func (p Policy) Digest() [32]byte {
 	return sha256.Sum256([]byte(p.encoding))
 }
 
+// CanonicalText returns the canonical text that Digest hashes. It returns the
+// empty string for a policy that NewPolicy did not build, including the zero
+// value, so an empty result never identifies a valid policy.
+func (p Policy) CanonicalText() string {
+	if !p.valid {
+		return ""
+	}
+	return p.encoding
+}
+
 // Equivalent reports whether two policies have the same canonical encoding. A
 // zero policy is not equivalent to any policy, including another zero policy.
 func Equivalent(a, b Policy) bool {

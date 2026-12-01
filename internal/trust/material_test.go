@@ -693,6 +693,30 @@ func TestOversizeFileDoesNotEchoContent(t *testing.T) {
 	}
 }
 
+// TestRootSetDigestOfMatchesSnapshot checks that the exported digest helper gives the snapshot's own root-set digest
+// for the same roots, independent of order and duplicates, and differs for a different set.
+func TestRootSetDigestOfMatchesSnapshot(t *testing.T) {
+	a, b, c := newCADER(t), newCADER(t), newCADER(t)
+	path := writeFixture(t, concat(pemCert(c), pemCert(a), pemCert(b), pemCert(a)), 0o600)
+	snap, err := ImportCustom("digest-helper", path)
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	want := snap.RootSetDigest()
+	if got := RootSetDigestOf(snap.Roots()); got != want {
+		t.Fatalf("RootSetDigestOf(snapshot roots) = %x, snapshot digest %x", got, want)
+	}
+	if got := RootSetDigestOf([][]byte{b, c, a, b}); got != want {
+		t.Fatalf("reordered and duplicated input = %x, want %x", got, want)
+	}
+	if got := RootSetDigestOf([][]byte{a, b}); got == want {
+		t.Fatal("a proper subset has the digest of the full set")
+	}
+	if got, exp := RootSetDigestOf(snap.Roots()), expectedRootSetDigest(snap.Roots()); got != exp {
+		t.Fatalf("helper disagrees with the independent expected digest: %x, want %x", got, exp)
+	}
+}
+
 func TestPackageDiscipline(t *testing.T) {
 	fset := token.NewFileSet()
 	materialForbidden := map[string]bool{
