@@ -1,0 +1,73 @@
+# Disposable PostgreSQL fixture (TLSBeacon D1), test infrastructure only.
+# Basis: ADR-001 §3 (test-only Docker exception and fixture safeguards), the Compose amendment S13 §3,
+# and amendment S14 §3 and §4 (C-V04).
+# Every run-identifying value comes from the environment. Each ${VAR:?} is fail-closed: a missing value stops
+# `docker compose`. The file holds no credentials and no defaults for run identity.
+# The harness in fixture.go creates the roles, the witness and every other object over a superuser connection.
+
+name: ${TLSBEACON_C7_PROJECT:?run-owned Compose project name required}
+
+services:
+  postgres:
+    # Digest pin. Pull only if the digest is missing locally (owner decision).
+    image: postgres@sha256:1018733457011bf88d81db98cf43aac6d5150afc18787dbe204771fedf80ff95
+    pull_policy: missing
+    restart: "no"
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    # Candidate minimum for the official entrypoint, which drops to the postgres user. Verify at run time.
+    # Any addition is recorded with the run evidence.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - SETGID
+      - SETUID
+    environment:
+      POSTGRES_DB: ${TLSBEACON_C7_DATABASE:?designated test database name required}
+      POSTGRES_PASSWORD_FILE: /run/secrets/superuser_password
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/fixture/pg_hba.conf
+      - -c
+      - listen_addresses=*
+    ports:
+      # Loopback only, ephemeral host port. The harness reads it back with `docker port` and checks it.
+      - "127.0.0.1::5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - type: bind
+        source: ${TLSBEACON_C7_HBA_FILE:?protected pg_hba.conf path required}
+        target: /etc/postgresql/fixture/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - superuser_password
+    networks:
+      - fixture
+    labels:
+      tlsbeacon.fixture: c7
+      tlsbeacon.run_id: ${TLSBEACON_C7_RUN_ID:?run ID required}
+
+volumes:
+  pgdata:
+    labels:
+      tlsbeacon.fixture: c7
+      tlsbeacon.run_id: ${TLSBEACON_C7_RUN_ID:?run ID required}
+
+networks:
+  fixture:
+    driver: bridge
+    labels:
+      tlsbeacon.fixture: c7
+      tlsbeacon.run_id: ${TLSBEACON_C7_RUN_ID:?run ID required}
+
+secrets:
+  superuser_password:
+    # The protected run directory is 0700. The secret file is 0644 inside it so the container's postgres user can
+    # read it. The directory, not the file mode, keeps other host users out.
+    file: ${TLSBEACON_C7_SECRET_DIR:?protected run directory required}/superuser_password
