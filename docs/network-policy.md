@@ -4,6 +4,8 @@
 
 **Governing sources:** [ADR-001 §6](architecture/01-adr-001-delivery-1-manual-inspection.md) (destination policy and authority boundary) and the [Delivery 1 task contract §6.2](tasks/01-delivery-1-manual-inspection-contract.md) (trust and destination policy). Where this document and those sources differ, the sources govern.
 
+**Pending amendment (draft, 2 December 2026):** §§2, 4, 6.1, 11 and 12 describe the link-local scope matching and the policy-text decoder defined in the draft [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md) (decisions D1-Z01, D1-Z02 and D1-P01). That amendment is not yet independently reviewed, owner-approved or committed. Until the plan step that implements it is committed, the code still implements the earlier behavior, in which a rule without a zone matches with or without a scope, and no decoder exists. The implementing step removes this note.
+
 ## 1. Scope
 
 The package authorizes numeric destinations only. Its entry point is `Authorize(p Policy, addr netip.Addr, zone string, port uint16) (Decision, error)`.
@@ -17,7 +19,7 @@ The package performs no network access, name resolution, dialing, clock read, en
 | public | none | No special class matched. An address needs only a matching grant. |
 | private | `private` | RFC 1918 IPv4 and IPv6 unique-local addresses. |
 | loopback | `loopback` | Loopback addresses, for lab and local fixtures. |
-| link-local | `link-local` | Link-local unicast addresses. A scoped IPv6 candidate must also match the rule's interface scope. |
+| link-local | `link-local` | Link-local unicast addresses. A scoped IPv6 candidate must also match the rule's interface scope: an allow rule must name that zone (§4). |
 | special-use | `special-use` | Other special-use unicast ranges in the table. Such a range is not public merely because it is not RFC 1918. |
 | metadata | `metadata` | An additive overlay for cloud metadata addresses and operator extensions. It is not a synonym for link-local space. |
 
@@ -45,7 +47,12 @@ An address that belongs to several protected classes requires every applicable a
 - A target is optional. The zero value means no target. A given target must be a valid, non-mapped address inside the prefix, and it must not be an unspecified, multicast or broadcast address.
 - A zone is optional. The empty string means no zone. A given zone requires an IPv6 prefix inside `fe80::/10` whose length is at least 10, and the zone must be valid zone text.
 
-A rule with a target matches only that exact address. A rule with a zone matches only the same non-empty scope. A rule without a zone matches with or without a scope.
+A rule with a target matches only that exact address. A rule with a zone matches only the same non-empty scope, compared byte for byte. The two rule kinds treat a missing zone differently:
+
+- An **allow** rule without a zone matches only a candidate without a scope. A scoped IPv6 link-local candidate is therefore authorized only by an allow rule that names its zone. Non-link-local candidates have no scope, so their matching is unchanged.
+- A **deny** rule without a zone matches every scope, so a deny can never be bypassed by supplying a scope. A deny rule with a zone matches only that scope.
+
+The canonical text and digest do not encode this matching rule. It is fixed by the code version, as defined in the amendment named above.
 
 ## 5. Zone text
 
@@ -69,6 +76,16 @@ metadata-extension prefix=8.8.4.4/32
 ```
 
 `Digest()` returns the SHA-256 of that encoding. A policy that `NewPolicy` did not build has the zero digest. `Equivalent(a, b)` is true only when both policies are valid and their encodings are equal. Two empty policies are equivalent. A zero policy is not equivalent to anything.
+
+### 6.1 Decoding stored canonical text
+
+The registry stores each policy as its digest and canonical text. A strict decoder in this package rebuilds a `Policy` from that text:
+
+- The text is accepted only in the exact canonical form of §6: the header `policy format=1 classification=1`, `\n` line ends with a final newline, no carriage return, byte-order mark, blank line or surrounding space, the fixed field order, rule lines in canonical order without duplicates, and metadata-extension lines last.
+- Rules and extensions are rebuilt through `NewRule` and `NewPolicy`, so every rule validation of §4 applies.
+- The decoder succeeds only when the rebuilt canonical text equals the input byte for byte and the rebuilt digest equals the stored digest. Otherwise it returns the zero `Policy` and a distinguishable error, and `Authorize` rejects the zero policy with `ErrInvalidPolicy`. Callers treat the error as a policy configuration failure, never as an empty or allow-all policy.
+- A header with another format version or classification-table version is rejected. The error names the stored and supported versions and tells the operator to replace the policy. A future classification-table version therefore invalidates stored policies until they are re-imported.
+- The decoder is pure: no network, name resolution, clock, environment, file or goroutine use.
 
 ## 7. Built-in metadata overlay
 
@@ -143,6 +160,7 @@ Outside the table, these addresses are invalid direct destinations and are rejec
 - Resolver infrastructure is not a grant. The seam takes numeric addresses only. It accepts no hostname, and it performs no DNS.
 - The package supports no proxy and reads no environment variables.
 - The policy is a seam only. Numeric enforcement at each actual dial, including retries and re-resolution, is not implemented here. This package dials nothing.
+- Binding a dial to the authorized scope is the dialer's obligation. This package authorizes only the (address, scope, port) it is given, and it never supplies or changes a scope.
 - Unlisted addresses are public. The completeness of the classification table therefore limits the protection, and it must be reviewed whenever the table version changes.
 
 ## 12. Implementation choices
@@ -150,7 +168,7 @@ Outside the table, these addresses are invalid direct destinations and are rejec
 - A class set is a bit set. `ClassPublic` marks the absence of a special class.
 - `RuleIndex` is the position of the deciding rule in canonical order. It is -1 when no rule decided the result.
 - Errors are distinguishable with `errors.Is`: `ErrInvalidPolicy`, `ErrInvalidCandidate`, `ErrInvalidRule` and `ErrInvalidExtension`.
-- A zero target or an empty zone means no narrowing.
+- A zero target means no narrowing. An empty zone means no narrowing on a deny rule. On an allow rule it matches only a candidate without a scope (§4).
 - An address with an embedded zone is rejected. The scope is passed separately.
 - The `::/96` entry lists `::/128` and `::1/128` as exclusions. `::1/128` remains loopback.
 
