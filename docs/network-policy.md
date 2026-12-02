@@ -4,8 +4,6 @@
 
 **Governing sources:** [ADR-001 §6](architecture/01-adr-001-delivery-1-manual-inspection.md) (destination policy and authority boundary) and the [Delivery 1 task contract §6.2](tasks/01-delivery-1-manual-inspection-contract.md) (trust and destination policy). Where this document and those sources differ, the sources govern.
 
-**Pending amendment (draft, 2 December 2026):** §§2, 4, 5, 6, 6.1, 11 and 12 describe the link-local scope matching, the rejection of the rule zone text `-` and the policy-text decoder defined in the draft [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md) (decisions D1-Z01, D1-Z02 and D1-P01). That amendment passed an independent round-2 re-review and the owner approved it on 2 December 2026 (approval record in the amendment); it is not implemented yet. Until the plan step that implements it is committed, the code still implements the earlier behavior, in which a rule without a zone matches with or without a scope, `NewRule` accepts the zone text `-`, and no decoder exists. The implementing step removes this note.
-
 ## 1. Scope
 
 The package authorizes numeric destinations only. Its entry point is `Authorize(p Policy, addr netip.Addr, zone string, port uint16) (Decision, error)`.
@@ -52,7 +50,7 @@ A rule with a target matches only that exact address. A rule with a zone matches
 - An **allow** rule without a zone matches only a candidate without a scope. A scoped IPv6 link-local candidate is therefore authorized only by an allow rule that names its zone. Non-link-local candidates have no scope, so their matching is unchanged.
 - A **deny** rule without a zone matches every scope, so a deny can never be bypassed by supplying a scope. A deny rule with a zone matches only that scope.
 
-The canonical text and digest do not encode this matching rule. It is fixed by the code version, as defined in the amendment named above.
+The canonical text and digest do not encode this matching rule. It is fixed by the code version, as defined in the approved [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md).
 
 ## 5. Zone text
 
@@ -81,7 +79,7 @@ metadata-extension prefix=8.8.4.4/32
 
 ### 6.1 Decoding stored canonical text
 
-The registry stores each policy as its digest and canonical text. A strict decoder in this package rebuilds a `Policy` from that text:
+The registry stores each policy as its digest and canonical text. A strict decoder in this package, `DecodePolicy(text, digest)`, rebuilds a `Policy` from that text:
 
 - The text is accepted only in the exact canonical form of §6: the header `policy format=1 classification=1`, `\n` line ends with a final newline, no carriage return, byte-order mark, blank line or surrounding space, the fixed field order, rule lines in canonical order without duplicates, and metadata-extension lines last.
 - Rules and extensions are rebuilt through `NewRule` and `NewPolicy`, so every rule validation of §4 applies. In a rule line, `acks=-`, `target=-` and `zone=-` decode as an empty acknowledgment set, no target and no zone. A policy stored before the zone text `-` was rejected, with a rule zone `-`, is byte-identical to one with no zone and therefore decodes as a zoneless rule; the operator should replace such a policy.
@@ -164,7 +162,7 @@ Outside the table, these addresses are invalid direct destinations and are rejec
 - The policy is a seam only. Numeric enforcement at each actual dial, including retries and re-resolution, is not implemented here. This package dials nothing.
 - Binding a dial to the authorized scope is the dialer's obligation. This package authorizes only the (address, scope, port) it is given, and it never supplies or changes a scope.
 - A zoneless allow rule makes `Authorize` return `allowed` for an unscoped IPv6 link-local candidate, and a zoned deny does not match it. The dialer must never contact such a candidate and must record a diagnostic instead. Such a candidate can come only from resolver answers, because endpoint registration rejects an unscoped link-local literal.
-- The digest identifies the policy text, not the matching code version. A report saved outside the application can carry the same digest across different matching semantics. Delivery 2 retained history must bind the matching-semantics version (draft amendment 03, §3 D1-Z01 item 2).
+- The digest identifies the policy text, not the matching code version. A report saved outside the application can carry the same digest across different matching semantics. Delivery 2 retained history must bind the matching-semantics version (approved [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md), §3 D1-Z01 item 2).
 - Unlisted addresses are public. The completeness of the classification table therefore limits the protection, and it must be reviewed whenever the table version changes.
 
 ## 12. Implementation choices

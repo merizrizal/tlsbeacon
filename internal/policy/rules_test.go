@@ -2,6 +2,7 @@ package policy
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"go/parser"
 	"go/token"
@@ -863,16 +864,219 @@ func TestCanonicalTextMatchesDigest(t *testing.T) {
 	}
 }
 
-// TestPackageDiscipline parses rules.go and checks that its imports are on the
-// allowlist and that no forbidden or internal package is imported.
+// TestAllowRuleZoneMatchesExactly checks the allow-rule zone rule in
+// docs/network-policy.md §4: a scoped candidate is authorized only by an allow
+// rule that names its exact zone, and an allow rule without a zone matches only
+// a candidate without a scope.
+func TestAllowRuleZoneMatchesExactly(t *testing.T) {
+	ll := ClassLinkLocal
+	zoneless := mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", "")})
+	expectDecision(t, "zoneless allow, scoped candidate", authorize(t, "zl-eth0", zoneless, "fe80::1", "eth0", 443),
+		want{allowed: false, reason: ReasonNoGrant, index: -1, classes: ll})
+	expectDecision(t, "zoneless allow, unscoped candidate", authorize(t, "zl-none", zoneless, "fe80::1", "", 443),
+		want{allowed: true, reason: ReasonAllowed, index: 0, classes: ll})
+
+	zoned := mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", "eth0")})
+	expectDecision(t, "same-zone allow", authorize(t, "z-eth0", zoned, "fe80::1", "eth0", 443),
+		want{allowed: true, reason: ReasonAllowed, index: 0, classes: ll})
+	expectDecision(t, "other-zone allow", authorize(t, "z-eth1", zoned, "fe80::1", "eth1", 443),
+		want{allowed: false, reason: ReasonNoGrant, index: -1, classes: ll})
+
+	// Canonical order puts the allow line before the deny line, so the allow is
+	// index 0 and the deny is index 1.
+	zonelessDeny := mustPolicy(t, []Rule{
+		mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", "eth0"),
+		mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", ""),
+	})
+	for _, scope := range []string{"eth0", "eth1", "", "-"} {
+		expectDecision(t, "zoneless deny denies scope "+scope, authorize(t, "zd-"+scope, zonelessDeny, "fe80::1", scope, 443),
+			want{allowed: false, reason: ReasonDenied, index: 1, classes: ll})
+	}
+
+	zonedDeny := mustPolicy(t, []Rule{
+		mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", "eth1"),
+		mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", "eth0"),
+	})
+	expectDecision(t, "zoned deny does not deny another scope", authorize(t, "zd-eth1", zonedDeny, "fe80::1", "eth1", 443),
+		want{allowed: true, reason: ReasonAllowed, index: 0, classes: ll})
+	expectDecision(t, "zoned deny denies its own scope", authorize(t, "zd-eth0", zonedDeny, "fe80::1", "eth0", 443),
+		want{allowed: false, reason: ReasonDenied, index: 1, classes: ll})
+	expectDecision(t, "zoned deny does not match unscoped candidate", authorize(t, "zd-none", zonedDeny, "fe80::1", "", 443),
+		want{allowed: false, reason: ReasonNoGrant, index: -1, classes: ll})
+
+	unscopedAllowZonedDeny := mustPolicy(t, []Rule{
+		mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", ""),
+		mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", "eth0"),
+	})
+	expectDecision(t, "unscoped link-local allowed by zoneless allow", authorize(t, "u-allow", unscopedAllowZonedDeny, "fe80::1", "", 443),
+		want{allowed: true, reason: ReasonAllowed, index: 0, classes: ll})
+
+	unscopedDenied := mustPolicy(t, []Rule{
+		mustRule(t, RuleAllow, "fe80::/10", ports443(), ll, "", ""),
+		mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", ""),
+	})
+	expectDecision(t, "zoneless deny denies unscoped link-local", authorize(t, "u-deny", unscopedDenied, "fe80::1", "", 443),
+		want{allowed: false, reason: ReasonDenied, index: 1, classes: ll})
+
+	v4 := mustPolicy(t, []Rule{mustRule(t, RuleAllow, "169.254.0.0/16", ports443(), ll, "", "")})
+	expectDecision(t, "ipv4 link-local unscoped is unchanged", authorize(t, "v4-ll", v4, "169.254.1.1", "", 443),
+		want{allowed: true, reason: ReasonAllowed, index: 0, classes: ll})
+	expectInvalidCandidate(t, "ipv4 link-local with a scope", v4, "169.254.1.1", "eth0", 443)
+}
+
+// TestZoneTextDashIsRejectedAsRuleZone checks docs/network-policy.md §4 and §6:
+// the zone text "-" is the canonical absent-zone marker, so it cannot be a rule
+// zone.
+func TestZoneTextDashIsRejectedAsRuleZone(t *testing.T) {
+	cases := []struct {
+		kind RuleKind
+		acks ClassSet
+	}{
+		{RuleAllow, ClassLinkLocal},
+		{RuleDeny, 0},
+	}
+	for _, c := range cases {
+		if _, err := NewRule(c.kind, mustPrefix("fe80::/10"), ports443(), c.acks, netip.Addr{}, "-"); !errors.Is(err, ErrInvalidRule) {
+			t.Errorf("%v rule with zone -: want ErrInvalidRule, got %v", c.kind, err)
+		}
+	}
+	for _, zone := range []string{"--", "a-", "eth0"} {
+		if _, err := NewRule(RuleAllow, mustPrefix("fe80::/10"), ports443(), ClassLinkLocal, netip.Addr{}, zone); err != nil {
+			t.Errorf("zone %q: unexpected error %v", zone, err)
+		}
+	}
+	if _, err := NewRule(RuleAllow, mustPrefix("10.0.0.0/8"), ports443(), ClassPrivate, netip.Addr{}, ""); err != nil {
+		t.Errorf("zoneless rule: unexpected error %v", err)
+	}
+
+	// A candidate scope "-" is valid zone text. No allow rule can carry it, so an
+	// allow grants nothing, and a zoneless deny still denies it.
+	allowOnly := mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "")})
+	expectDecision(t, "candidate scope - with zoneless allow", authorize(t, "dash", allowOnly, "fe80::1", "-", 443),
+		want{allowed: false, reason: ReasonNoGrant, index: -1, classes: ClassLinkLocal})
+	withDeny := mustPolicy(t, []Rule{
+		mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", ""),
+		mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", ""),
+	})
+	expectDecision(t, "candidate scope - with zoneless deny", authorize(t, "dash-deny", withDeny, "fe80::1", "-", 443),
+		want{allowed: false, reason: ReasonDenied, index: 1, classes: ClassLinkLocal})
+}
+
+// TestGoldenCanonicalTextAndDigest pins the canonical text and digest of policies
+// whose meaning the allow-rule zone matching change must not alter. The values were
+// captured from the code before that change and are hard-coded on purpose: a
+// different value is a format change, not a test update.
+func TestGoldenCanonicalTextAndDigest(t *testing.T) {
+	r1 := mustRule(t, RuleAllow, "10.0.0.0/8", ports443(), ClassPrivate, "", "")
+	r2 := mustRule(t, RuleAllow, "0.0.0.0/0", ports443(), 0, "", "")
+	r3 := mustRule(t, RuleDeny, "192.0.2.0/24", []PortRange{{Lo: 25, Hi: 25}}, 0, "", "")
+	cases := []struct {
+		name   string
+		policy Policy
+		text   string
+		digest string
+	}{
+		{"empty", mustPolicy(t, nil),
+			"policy format=1 classification=1\n",
+			"a59542ad73882e0c76303e8895b120aac8434fa6817e59b6503d41f7fab4ac85"},
+		{"zoneless-private-allow", mustPolicy(t, []Rule{r1}),
+			"policy format=1 classification=1\nrule kind=allow prefix=10.0.0.0/8 ports=443-443 acks=private target=- zone=-\n",
+			"00f429de3c98e7e3e36dc512b5ca9bc8add131b9ac507df60204764af9d72579"},
+		{"zoneless-broad-allow", mustPolicy(t, []Rule{r2}),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=443-443 acks=- target=- zone=-\n",
+			"4b66e23fe004ece96abd92a4a5f71da4f93e48fadac12f39fa65681505ac6577"},
+		{"deny-only", mustPolicy(t, []Rule{r3}),
+			"policy format=1 classification=1\nrule kind=deny prefix=192.0.2.0/24 ports=25-25 acks=- target=- zone=-\n",
+			"9970a435187a88684eccad3f184540eec3c0ccbadfe46b236e0b1f749442f08e"},
+		{"merged-ports", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "10.0.0.0/8", []PortRange{{Lo: 80, Hi: 95}}, ClassPrivate, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=10.0.0.0/8 ports=80-95 acks=private target=- zone=-\n",
+			"791f060dbb110675de007710bdd7dde92ee43ea1c7a8a81beefd7d75802fa001"},
+		{"overlap-merge-input", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "10.0.0.0/8", []PortRange{{Lo: 80, Hi: 90}, {Lo: 85, Hi: 95}}, ClassPrivate, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=10.0.0.0/8 ports=80-95 acks=private target=- zone=-\n",
+			"791f060dbb110675de007710bdd7dde92ee43ea1c7a8a81beefd7d75802fa001"},
+		{"multi-port-ranges", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "0.0.0.0/0", []PortRange{{Lo: 1, Hi: 1}, {Lo: 443, Hi: 443}, {Lo: 8000, Hi: 8443}}, 0, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=1-1,443-443,8000-8443 acks=- target=- zone=-\n",
+			"e2bfbb3a00dc678de04a74c9a5c12bb012dfd377a1dd0a6dedff666fe293dcc2"},
+		{"port-boundary", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "0.0.0.0/0", []PortRange{{Lo: 1, Hi: 65535}}, 0, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=1-65535 acks=- target=- zone=-\n",
+			"a7f8049423e24636ede8040e54de46449a619f6720ee29dbe1e20537d78044c2"},
+		{"target-v4", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "10.0.0.0/24", ports443(), ClassPrivate, "10.0.0.5", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=10.0.0.0/24 ports=443-443 acks=private target=10.0.0.5 zone=-\n",
+			"b1dbb91329bad48b8ece844c1a812c7503149347b1e33f461c8eddbbce527d56"},
+		{"target-v6-all-acks", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "::/0", ports443(), allAcks, "2001:db8::1", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=::/0 ports=443-443 acks=link-local,loopback,metadata,private,special-use target=2001:db8::1 zone=-\n",
+			"2ccd2f56eb9d78bc87a7ad08f0b2f29b0d0e9a558e5a45a5ceebd40b20b422e3"},
+		{"acks-combo", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "0.0.0.0/0", ports443(), ClassPrivate|ClassLoopback|ClassSpecialUse, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=443-443 acks=loopback,private,special-use target=- zone=-\n",
+			"3a8b158e2c2abde540842a8c4c5c049670def3b7cf52aad476eb8e24cd0e3f95"},
+		{"ipv6-documentation-special", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "2001:db8::/32", ports443(), ClassSpecialUse, "", "")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=2001:db8::/32 ports=443-443 acks=special-use target=- zone=-\n",
+			"92983fd6b35d64679eeb76373b167aed91b017419084388e30e967506b32297b"},
+		{"zone-eth0", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "eth0")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=eth0\n",
+			"3177cc68683ad4800802017070a9d9faaa602746ddf7faa660f97aa0c8259ec8"},
+		{"zone-eth1", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "eth1")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=eth1\n",
+			"0fe0a89199520dd53f120a2a0064e41892009865727b71294a4623d25d65df2c"},
+		{"zone-dash-dash", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "--")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=--\n",
+			"3014cc57f0fc9799f9bcd87f09996f4cc75e7c61be0d9bb0d66328c40a775a5a"},
+		{"zone-a-dash", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "a-")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=a-\n",
+			"646c8e79f94e379f62c70e76c6366e15cbb3f333e6ed90cff7db0534f1064612"},
+		{"zone-15-bytes", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "abcdefghijklmno")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=abcdefghijklmno\n",
+			"e0cf835cc9461c85a367e4f0459589a762af6469d9a9feadf321915e44b71b9c"},
+		{"zone-dot-underscore", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "fe80::/10", ports443(), ClassLinkLocal, "", "eth.0_1-x")}),
+			"policy format=1 classification=1\nrule kind=allow prefix=fe80::/10 ports=443-443 acks=link-local target=- zone=eth.0_1-x\n",
+			"9cad20c03599e22b0ee5e5db0b9ef1ee7f75b5a58b3417cbdf50581db71ea913"},
+		{"zone-deny-eth0", mustPolicy(t, []Rule{mustRule(t, RuleDeny, "fe80::/10", ports443(), 0, "", "eth0")}),
+			"policy format=1 classification=1\nrule kind=deny prefix=fe80::/10 ports=443-443 acks=- target=- zone=eth0\n",
+			"10b66d7076611b7e0f37c3606815daf487777f25b9bace5ec6be1df61de11fe6"},
+		{"metadata-extension", mustPolicy(t, []Rule{mustRule(t, RuleAllow, "8.8.0.0/16", ports443(), ClassMetadata, "", "")}, mustPrefix("8.8.4.4/32")),
+			"policy format=1 classification=1\nrule kind=allow prefix=8.8.0.0/16 ports=443-443 acks=metadata target=- zone=-\nmetadata-extension prefix=8.8.4.4/32\n",
+			"1a3d108d910502f065e8fd203b7fdd28affe848457eb1e0c500e9689621662f9"},
+		{"extension-only", mustPolicy(t, nil, mustPrefix("100.64.0.0/10")),
+			"policy format=1 classification=1\nmetadata-extension prefix=100.64.0.0/10\n",
+			"1bd38b6c53125780b2eea09fb5b2cd2a70cc0eeb5248ad9de6603c7b4a71ad3a"},
+		{"mixed-three-rules", mustPolicy(t, []Rule{r1, r2, r3}),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=443-443 acks=- target=- zone=-\nrule kind=allow prefix=10.0.0.0/8 ports=443-443 acks=private target=- zone=-\nrule kind=deny prefix=192.0.2.0/24 ports=25-25 acks=- target=- zone=-\n",
+			"dd6dc7c1fdd535be6d4ea8e26aa0b73b019dbfa8173e12a33c603d4e7bb2b94a"},
+		{"mixed-with-two-extensions", mustPolicy(t, []Rule{r1, r2, r3}, mustPrefix("8.8.4.4/32"), mustPrefix("1.1.1.1/32")),
+			"policy format=1 classification=1\nrule kind=allow prefix=0.0.0.0/0 ports=443-443 acks=- target=- zone=-\nrule kind=allow prefix=10.0.0.0/8 ports=443-443 acks=private target=- zone=-\nrule kind=deny prefix=192.0.2.0/24 ports=25-25 acks=- target=- zone=-\nmetadata-extension prefix=1.1.1.1/32\nmetadata-extension prefix=8.8.4.4/32\n",
+			"d3650e1ade8076c3ca97e9428ce0011335bbde936b4e673cd77a60ad0f62a02d"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.policy.CanonicalText(); got != c.text {
+				t.Errorf("canonical text\n got: %q\nwant: %q", got, c.text)
+			}
+			d := c.policy.Digest()
+			if got := hex.EncodeToString(d[:]); got != c.digest {
+				t.Errorf("digest %s, want %s", got, c.digest)
+			}
+		})
+	}
+}
+
+// TestPackageDiscipline parses the non-test source files of the package and checks
+// that their imports are on the allowlist and that no forbidden or internal
+// package is imported.
 func TestPackageDiscipline(t *testing.T) {
+	for _, name := range []string{"rules.go", "decode.go"} {
+		t.Run(name, func(t *testing.T) { checkImports(t, name) })
+	}
+}
+
+func checkImports(t *testing.T, name string) {
+	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "rules.go", nil, parser.ImportsOnly)
+	file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
 	if err != nil {
-		t.Fatalf("parse rules.go: %v", err)
+		t.Fatalf("parse %s: %v", name, err)
 	}
 	if file.Name.Name != "policy" {
-		t.Errorf("package name %q, want policy", file.Name.Name)
+		t.Errorf("%s: package name %q, want policy", name, file.Name.Name)
 	}
 	allowed := map[string]bool{
 		"crypto/sha256": true, "errors": true, "fmt": true, "net/netip": true,
@@ -890,13 +1094,13 @@ func TestPackageDiscipline(t *testing.T) {
 			t.Fatalf("import path %s: %v", imp.Path.Value, err)
 		}
 		if strings.Contains(path, "internal/") {
-			t.Errorf("rules.go imports internal package %q", path)
+			t.Errorf("%s imports internal package %q", name, path)
 		}
 		if forbidden[path] {
-			t.Errorf("rules.go imports forbidden package %q", path)
+			t.Errorf("%s imports forbidden package %q", name, path)
 		}
 		if !allowed[path] {
-			t.Errorf("rules.go imports %q, which is not on the allowlist", path)
+			t.Errorf("%s imports %q, which is not on the allowlist", name, path)
 		}
 	}
 }

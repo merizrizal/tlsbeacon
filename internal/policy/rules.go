@@ -208,7 +208,8 @@ type Rule struct {
 
 // NewRule validates and copies a rule. A zero target means that the rule is not
 // narrowed to one address. An empty zone means that the rule is not narrowed to
-// one interface scope.
+// one interface scope. The zone text "-" is rejected, because the canonical text
+// writes an absent zone as "-" and the two must stay distinct.
 func NewRule(kind RuleKind, prefix netip.Prefix, ports []PortRange, acks ClassSet, target netip.Addr, zone string) (Rule, error) {
 	if kind != RuleAllow && kind != RuleDeny {
 		return Rule{}, ruleError("kind must be allow or deny")
@@ -238,6 +239,9 @@ func NewRule(kind RuleKind, prefix netip.Prefix, ports []PortRange, acks ClassSe
 	if zone != "" {
 		if !prefix.Addr().Is6() || prefix.Bits() < linkLocalUnicastPrefix.Bits() || !linkLocalUnicastPrefix.Contains(prefix.Addr()) {
 			return Rule{}, ruleError("zone narrowing requires an IPv6 prefix inside fe80::/10")
+		}
+		if zone == "-" {
+			return Rule{}, ruleError("zone text - is the canonical absent-zone marker and cannot name a zone")
 		}
 		if !validZone(zone) {
 			return Rule{}, ruleError("zone text must be 1 to 15 ASCII letters, digits, dots, hyphens or underscores")
@@ -526,13 +530,18 @@ func (p Policy) classify(dest netip.Addr) ClassSet {
 }
 
 // matches reports whether the rule covers the unmapped destination, port and
-// scope. A rule without a zone matches with or without a scope.
+// scope. An allow rule matches only the same scope, so a rule without a zone
+// matches only a candidate without a scope. A deny rule without a zone matches
+// every scope, so a scope can never bypass a deny.
 func (r Rule) matches(dest netip.Addr, zone string, port uint16) bool {
 	if !r.prefix.Contains(dest) || !portIn(r.ports, port) {
 		return false
 	}
 	if r.target.IsValid() && r.target != dest {
 		return false
+	}
+	if r.kind == RuleAllow {
+		return r.zone == zone
 	}
 	return r.zone == "" || r.zone == zone
 }
