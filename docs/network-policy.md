@@ -4,7 +4,7 @@
 
 **Governing sources:** [ADR-001 §6](architecture/01-adr-001-delivery-1-manual-inspection.md) (destination policy and authority boundary) and the [Delivery 1 task contract §6.2](tasks/01-delivery-1-manual-inspection-contract.md) (trust and destination policy). Where this document and those sources differ, the sources govern.
 
-**Pending amendment (draft, 2 December 2026):** §§2, 4, 6.1, 11 and 12 describe the link-local scope matching and the policy-text decoder defined in the draft [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md) (decisions D1-Z01, D1-Z02 and D1-P01). That amendment is not yet independently reviewed, owner-approved or committed. Until the plan step that implements it is committed, the code still implements the earlier behavior, in which a rule without a zone matches with or without a scope, and no decoder exists. The implementing step removes this note.
+**Pending amendment (draft, 2 December 2026):** §§2, 4, 5, 6, 6.1, 11 and 12 describe the link-local scope matching, the rejection of the rule zone text `-` and the policy-text decoder defined in the draft [ADR-001 amendment 03](architecture/03-adr-001-amendment-d1-scope-and-policy-decoder.md) (decisions D1-Z01, D1-Z02 and D1-P01). That amendment is a committed draft that is not owner-approved and has not passed independent re-review. Until the plan step that implements it is committed, the code still implements the earlier behavior, in which a rule without a zone matches with or without a scope, `NewRule` accepts the zone text `-`, and no decoder exists. The implementing step removes this note.
 
 ## 1. Scope
 
@@ -45,7 +45,7 @@ An address that belongs to several protected classes requires every applicable a
 - Acknowledgments must be a subset of the five protected classes. `public` is not an acknowledgment.
 - A deny rule must have no acknowledgments.
 - A target is optional. The zero value means no target. A given target must be a valid, non-mapped address inside the prefix, and it must not be an unspecified, multicast or broadcast address.
-- A zone is optional. The empty string means no zone. A given zone requires an IPv6 prefix inside `fe80::/10` whose length is at least 10, and the zone must be valid zone text.
+- A zone is optional. The empty string means no zone. A given zone requires an IPv6 prefix inside `fe80::/10` whose length is at least 10, and the zone must be valid zone text (§5). The zone text `-` is rejected, because the canonical text uses `-` for an absent zone (§6).
 
 A rule with a target matches only that exact address. A rule with a zone matches only the same non-empty scope, compared byte for byte. The two rule kinds treat a missing zone differently:
 
@@ -56,7 +56,9 @@ The canonical text and digest do not encode this matching rule. It is fixed by t
 
 ## 5. Zone text
 
-A valid zone is 1 to 15 bytes, drawn from ASCII letters, digits, `.`, `-` and `_`. This matches the Linux interface-name limit (IFNAMSIZ − 1). Numeric interface indexes are digits, so they are accepted.
+A valid zone is 1 to 15 bytes, drawn from ASCII letters, digits, `.`, `-` and `_`. This matches the Linux interface-name limit (IFNAMSIZ − 1). Numeric interface indexes are digits, so they are accepted. The single text `-` is not accepted as a rule zone (§4). A candidate scope `-` can match no allow rule, because no rule can carry that zone, and a zoneless deny still matches it.
+
+A rule zone is compared byte for byte with the candidate scope, so the operator must write it exactly as the registered target spells its scope. A rule zone `2` does not match the scope `eth0`, and the candidate then fails closed.
 
 ## 6. Policy construction and canonical identity
 
@@ -67,7 +69,7 @@ A valid zone is 1 to 15 bytes, drawn from ASCII letters, digits, `.`, `-` and `_
 - Metadata extensions must be valid, masked and not IPv4-mapped. They are sorted, and duplicates collapse.
 - Empty inputs produce a valid deny-all policy. The zero value of `Policy` is invalid.
 
-Each rule has the canonical line `rule kind=… prefix=… ports=… acks=… target=… zone=…`, where `-` stands for an absent acknowledgment set, target or zone. The canonical encoding begins with a header that names the format version and the classification table version. It then lists the rules and then the metadata extensions:
+Each rule has the canonical line `rule kind=… prefix=… ports=… acks=… target=… zone=…`, where `-` stands for an absent acknowledgment set, target or zone. Because `NewRule` rejects the zone text `-` (§4), a rule that has a zone never prints `zone=-`, so the encoding of the zone is unambiguous. The canonical encoding begins with a header that names the format version and the classification table version. It then lists the rules and then the metadata extensions:
 
 ```text
 policy format=1 classification=1
@@ -82,7 +84,7 @@ metadata-extension prefix=8.8.4.4/32
 The registry stores each policy as its digest and canonical text. A strict decoder in this package rebuilds a `Policy` from that text:
 
 - The text is accepted only in the exact canonical form of §6: the header `policy format=1 classification=1`, `\n` line ends with a final newline, no carriage return, byte-order mark, blank line or surrounding space, the fixed field order, rule lines in canonical order without duplicates, and metadata-extension lines last.
-- Rules and extensions are rebuilt through `NewRule` and `NewPolicy`, so every rule validation of §4 applies.
+- Rules and extensions are rebuilt through `NewRule` and `NewPolicy`, so every rule validation of §4 applies. In a rule line, `acks=-`, `target=-` and `zone=-` decode as an empty acknowledgment set, no target and no zone. A policy stored before the zone text `-` was rejected, with a rule zone `-`, is byte-identical to one with no zone and therefore decodes as a zoneless rule; the operator should replace such a policy.
 - The decoder succeeds only when the rebuilt canonical text equals the input byte for byte and the rebuilt digest equals the stored digest. Otherwise it returns the zero `Policy` and a distinguishable error, and `Authorize` rejects the zero policy with `ErrInvalidPolicy`. Callers treat the error as a policy configuration failure, never as an empty or allow-all policy.
 - A header with another format version or classification-table version is rejected. The error names the stored and supported versions and tells the operator to replace the policy. A future classification-table version therefore invalidates stored policies until they are re-imported.
 - The decoder is pure: no network, name resolution, clock, environment, file or goroutine use.
@@ -161,6 +163,8 @@ Outside the table, these addresses are invalid direct destinations and are rejec
 - The package supports no proxy and reads no environment variables.
 - The policy is a seam only. Numeric enforcement at each actual dial, including retries and re-resolution, is not implemented here. This package dials nothing.
 - Binding a dial to the authorized scope is the dialer's obligation. This package authorizes only the (address, scope, port) it is given, and it never supplies or changes a scope.
+- A zoneless allow rule makes `Authorize` return `allowed` for an unscoped IPv6 link-local candidate, and a zoned deny does not match it. The dialer must never contact such a candidate and must record a diagnostic instead. Such a candidate can come only from resolver answers, because endpoint registration rejects an unscoped link-local literal.
+- The digest identifies the policy text, not the matching code version. A report saved outside the application can carry the same digest across different matching semantics. Delivery 2 retained history must bind the matching-semantics version (draft amendment 03, §3 D1-Z01 item 2).
 - Unlisted addresses are public. The completeness of the classification table therefore limits the protection, and it must be reviewed whenever the table version changes.
 
 ## 12. Implementation choices
@@ -168,7 +172,7 @@ Outside the table, these addresses are invalid direct destinations and are rejec
 - A class set is a bit set. `ClassPublic` marks the absence of a special class.
 - `RuleIndex` is the position of the deciding rule in canonical order. It is -1 when no rule decided the result.
 - Errors are distinguishable with `errors.Is`: `ErrInvalidPolicy`, `ErrInvalidCandidate`, `ErrInvalidRule` and `ErrInvalidExtension`.
-- A zero target means no narrowing. An empty zone means no narrowing on a deny rule. On an allow rule it matches only a candidate without a scope (§4).
+- A zero target means no narrowing. An empty zone means no narrowing on a deny rule. On an allow rule it matches only a candidate without a scope (§4). `NewRule` rejects the zone text `-`, so an empty zone and the printed `zone=-` mean the same thing (§6).
 - An address with an embedded zone is rejected. The scope is passed separately.
 - The `::/96` entry lists `::/128` and `::1/128` as exclusions. `::1/128` remains loopback.
 
