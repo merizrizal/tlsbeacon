@@ -338,7 +338,7 @@ func TestMappedScopeMetadataPortAndDenyCases(t *testing.T) {
 		spy := &dialSpy{}
 		cands := []candidate{{addr: netip.MustParseAddr("127.0.0.1"), zone: "eth0", source: SourceLiteral}}
 
-		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, port, cands, nil)
+		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, target{port: port}, cands, nil)
 		if err != nil {
 			t.Fatalf("tryCandidates: %v", err)
 		}
@@ -367,7 +367,7 @@ func TestMappedScopeMetadataPortAndDenyCases(t *testing.T) {
 		spy := &dialSpy{}
 		cands := []candidate{{addr: netip.MustParseAddr("127.0.0.1"), source: SourceLiteral}}
 
-		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, 0, cands, nil)
+		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, target{port: 0}, cands, nil)
 		if err != nil {
 			t.Fatalf("tryCandidates: %v", err)
 		}
@@ -389,7 +389,7 @@ func TestMappedScopeMetadataPortAndDenyCases(t *testing.T) {
 		}
 		spy := &dialSpy{}
 
-		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, port, cands, nil)
+		attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), p, target{port: port}, cands, nil)
 		if err != nil {
 			t.Fatalf("tryCandidates: %v", err)
 		}
@@ -651,10 +651,10 @@ func TestBudgetPropagationUsesTheSameDeadline(t *testing.T) {
 	var hasDeadline bool
 	s := testSettings(nil, &dialSpy{})
 	s.budget = budget
-	s.handover = func(ctx context.Context, conn net.Conn) bool {
+	s.handover = func(ctx context.Context, conn net.Conn, _ string) handoverResult {
 		deadline, hasDeadline = ctx.Deadline()
 		_ = conn.Close()
-		return true
+		return handoverResult{Outcome: OutcomeHandedOver, Stop: true}
 	}
 
 	t0 := time.Now()
@@ -730,7 +730,7 @@ func TestZeroPolicyValueCausesNoContact(t *testing.T) {
 	spy := &dialSpy{}
 	cands := []candidate{{addr: netip.MustParseAddr("127.0.0.1"), source: SourceLiteral}}
 
-	attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), policy.Policy{}, port, cands, nil)
+	attempts, err := tryCandidates(context.Background(), testSettings(nil, spy), policy.Policy{}, target{port: port}, cands, nil)
 
 	requireConfigError(t, err)
 	if len(attempts) != 0 {
@@ -815,10 +815,10 @@ func TestPeerMismatchIsClosedAndNeverHandedOver(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, addrPortText("127.0.0.2", port))
 	}
 	handed := false
-	s.handover = func(ctx context.Context, conn net.Conn) bool {
+	s.handover = func(ctx context.Context, conn net.Conn, _ string) handoverResult {
 		handed = true
 		_ = conn.Close()
-		return true
+		return handoverResult{Outcome: OutcomeHandedOver, Stop: true}
 	}
 
 	res := mustProbe(t, s, snap)

@@ -3,8 +3,9 @@
 // The probe decodes the policy captured in an effective snapshot, resolves the endpoint
 // host at most once under one monotonic budget, authorizes every numeric candidate, dials
 // only the exact authorized address, port and scope, verifies the peer, and hands the first
-// verified connection to a continuation. The continuation is a stub in this chunk, so a
-// probe never completes an inspection: every result is CompletionUnavailable.
+// verified connection to the TLS observation stage (tls.go). That stage records evidence and
+// reports whether the candidate loop must stop. A probe never completes an inspection: every
+// result is CompletionUnavailable, because assessment does not exist yet.
 package probe
 
 import (
@@ -16,6 +17,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/merizrizal/tlsbeacon/internal/endpoint"
@@ -41,12 +43,12 @@ type Input struct {
 	Resolver Resolver
 }
 
-// Completion is the completion of a probe. In this chunk only CompletionUnavailable
-// exists. A probe never reports success, health or inspection completion.
+// Completion is the completion of a probe. Only CompletionUnavailable exists until the
+// assessment stages do. A probe never reports success, health or inspection completion.
 type Completion string
 
-// CompletionUnavailable means that the probe did not complete an inspection. Certificate
-// observation and assessment do not exist yet.
+// CompletionUnavailable means that the probe did not complete an inspection. A TLS observation
+// is evidence, not an assessment, so it does not complete one.
 const CompletionUnavailable Completion = "unavailable"
 
 // Source records how a candidate was obtained.
@@ -86,7 +88,15 @@ const (
 	OutcomeCancelled Outcome = "cancelled"
 )
 
+// Cause classifies a failed dial structurally. A refused connection is a distinct connection
+// diagnostic, never a timeout (S10 §7.2).
+type Cause string
+
+// CauseRefused means that the peer actively refused the connection.
+const CauseRefused Cause = "refused"
+
 // Attempt records one candidate attempt, or the resolution step, in the order it happened.
+// TLS is set when the candidate reached the TLS observation stage.
 type Attempt struct {
 	Address netip.Addr
 	Zone    string
@@ -94,6 +104,8 @@ type Attempt struct {
 	Source  Source
 	Outcome Outcome
 	Reason  string
+	Cause   Cause
+	TLS     *TLSStage
 }
 
 // Result is the outcome of one probe. Attempts keeps every diagnostic in order.
@@ -126,10 +138,21 @@ type candidate struct {
 // dialFunc matches net.Dialer.DialContext. Tests replace it with a spy.
 type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-// handoverFunc receives a connection whose peer was verified against the authorized
-// triple. It owns the connection and must close it. The returned stop reports whether the
-// candidate loop must end. Chunk 13 uses it to stop once certificate evidence exists.
-type handoverFunc func(ctx context.Context, conn net.Conn) (stop bool)
+// handoverFunc receives a connection whose peer was verified against the authorized triple.
+// sni is the server name the TLS stage sends, or "" for none. The function owns the
+// connection and must close it. Its result gives the attempt outcome and whether the
+// candidate loop must end.
+type handoverFunc func(ctx context.Context, conn net.Conn, sni string) handoverResult
+
+// handoverResult is the outcome of the stage that received a verified connection.
+type handoverResult struct {
+	Outcome Outcome
+	Reason  string
+	TLS     *TLSStage
+	// Stop ends the candidate loop. It is set only after certificate evidence exists, so that
+	// a failure before evidence is the only thing that allows the next candidate.
+	Stop bool
+}
 
 // settings are the seams of one probe. Production uses the defaults in Probe.
 type settings struct {
@@ -139,8 +162,9 @@ type settings struct {
 	handover handoverFunc
 }
 
-// Probe runs the numeric connection stage for one captured snapshot. In this chunk it
-// never completes an inspection, and it returns CompletionUnavailable with its attempts.
+// Probe runs the numeric connection stage and the TLS observation stage for one captured
+// snapshot. It never completes an inspection, and it returns CompletionUnavailable with its
+// attempts.
 func Probe(ctx context.Context, in Input) (Result, error) {
 	r := in.Resolver
 	if r == nil {
@@ -150,7 +174,7 @@ func Probe(ctx context.Context, in Input) (Result, error) {
 		budget:   DefaultBudget,
 		resolver: r,
 		dial:     (&net.Dialer{}).DialContext,
-		handover: closeAndStop,
+		handover: observeTLS(time.Now),
 	}, in.Snapshot)
 }
 
@@ -161,11 +185,11 @@ func productionResolver() Resolver {
 	return &net.Resolver{PreferGo: true}
 }
 
-// closeAndStop is the Chunk 12 continuation. It closes the verified connection and stops
-// the candidate loop. Chunk 13 replaces it with the TLS stage.
-func closeAndStop(_ context.Context, conn net.Conn) bool {
+// closeAndStop is the Chunk 12 continuation, kept as a test seam. It closes the verified
+// connection without observing it, and it stops the candidate loop.
+func closeAndStop(_ context.Context, conn net.Conn, _ string) handoverResult {
 	_ = conn.Close()
-	return true
+	return handoverResult{Outcome: OutcomeHandedOver, Reason: "peer verified; handed to the continuation", Stop: true}
 }
 
 // probeWith runs one probe: one budget, one policy capture, at most one resolution, then
@@ -206,13 +230,30 @@ func probeWith(parent context.Context, s settings, snap registry.EffectiveSnapsh
 		return unavailable(nil), &ConfigError{Reason: "endpoint connection host is not valid"}
 	}
 
-	attempts, err := tryCandidates(ctx, s, p, ep.Port(), cands, nil)
+	tgt := target{port: ep.Port(), sni: sniFor(ep.ExpectedIdentity())}
+	attempts, err := tryCandidates(ctx, s, p, tgt, cands, nil)
 	return unavailable(attempts), err
 }
 
-// unavailable is the only completion this chunk produces.
+// unavailable is the only completion the probe produces.
 func unavailable(attempts []Attempt) Result {
 	return Result{Completion: CompletionUnavailable, Attempts: attempts}
+}
+
+// target is what each candidate attempt needs from the endpoint: the port to dial and the
+// server name the TLS stage sends.
+type target struct {
+	port uint16
+	sni  string
+}
+
+// sniFor returns the SNI for an expected identity. A DNS identity is the canonical SNI, even
+// over an IP connection. An IP identity sends none, even over a DNS connection (S10 §6.3).
+func sniFor(id endpoint.ExpectedIdentity) string {
+	if id.Kind() == endpoint.KindDNSName {
+		return id.Canonical()
+	}
+	return ""
 }
 
 // capturePolicy decodes the stored policy once. A digest that is not 32 bytes of hex, or a
@@ -318,16 +359,16 @@ func resolvedCandidates(answers []netip.Addr) []candidate {
 // a connection is handed over and the continuation asks to stop. A failure before hand-over
 // moves on to the next candidate inside the same budget. A configuration error stops the loop
 // at once and is returned with the attempts made so far.
-func tryCandidates(ctx context.Context, s settings, p policy.Policy, port uint16, cands []candidate, attempts []Attempt) ([]Attempt, error) {
+func tryCandidates(ctx context.Context, s settings, p policy.Policy, t target, cands []candidate, attempts []Attempt) ([]Attempt, error) {
 	for _, c := range cands {
 		if err := ctx.Err(); err != nil {
 			o, reason := contextOutcome(ctx)
 			return append(attempts, Attempt{
-				Address: c.addr, Zone: c.zone, Port: port, Source: c.source,
+				Address: c.addr, Zone: c.zone, Port: t.port, Source: c.source,
 				Outcome: o, Reason: reason,
 			}), nil
 		}
-		a, stop, err := attemptCandidate(ctx, s, p, port, c)
+		a, stop, err := attemptCandidate(ctx, s, p, t, c)
 		if err != nil {
 			// A configuration error is not a candidate attempt, so nothing is recorded for it.
 			return attempts, err
@@ -342,9 +383,9 @@ func tryCandidates(ctx context.Context, s settings, p policy.Policy, port uint16
 
 // attemptCandidate decides one candidate and contacts it only when every check passes. The stop
 // result is true only when a connection was handed over and the continuation asked to stop.
-func attemptCandidate(ctx context.Context, s settings, p policy.Policy, port uint16, c candidate) (Attempt, bool, error) {
-	a := Attempt{Address: c.addr, Zone: c.zone, Port: port, Source: c.source}
-	d, err := policy.Authorize(p, c.addr, c.zone, port)
+func attemptCandidate(ctx context.Context, s settings, p policy.Policy, t target, c candidate) (Attempt, bool, error) {
+	a := Attempt{Address: c.addr, Zone: c.zone, Port: t.port, Source: c.source}
+	d, err := policy.Authorize(p, c.addr, c.zone, t.port)
 	switch {
 	case errors.Is(err, policy.ErrInvalidCandidate):
 		a.Outcome, a.Reason = OutcomeInvalidCandidate, err.Error()
@@ -359,16 +400,17 @@ func attemptCandidate(ctx context.Context, s settings, p policy.Policy, port uin
 		a.Outcome, a.Reason = OutcomeUnscopedLinkLocal, "unscoped IPv6 link-local candidate is never contacted"
 		return a, false, nil
 	}
-	a, stop := dialCandidate(ctx, s, c, port)
+	a, stop := dialCandidate(ctx, s, c, t)
 	return a, stop, nil
 }
 
 // dialCandidate dials one authorized triple and verifies the peer. The dial string is built only
-// from the authorized address, scope and port. It is never built from a host name.
-func dialCandidate(ctx context.Context, s settings, c candidate, port uint16) (Attempt, bool) {
-	a := Attempt{Address: c.addr, Zone: c.zone, Port: port, Source: c.source}
-	target := netip.AddrPortFrom(c.addr.WithZone(c.zone), port).String()
-	conn, err := s.dial(ctx, "tcp", target)
+// from the authorized address, scope and port. It is never built from a host name. A verified
+// connection is passed to the TLS observation stage, which reports the attempt outcome.
+func dialCandidate(ctx context.Context, s settings, c candidate, t target) (Attempt, bool) {
+	a := Attempt{Address: c.addr, Zone: c.zone, Port: t.port, Source: c.source}
+	dialTo := netip.AddrPortFrom(c.addr.WithZone(c.zone), t.port).String()
+	conn, err := s.dial(ctx, "tcp", dialTo)
 	if err == nil && conn == nil {
 		err = errors.New("dialer returned no connection")
 	}
@@ -382,6 +424,9 @@ func dialCandidate(ctx context.Context, s settings, c candidate, port uint16) (A
 			return a, false
 		}
 		a.Outcome, a.Reason = OutcomeDialFailed, err.Error()
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			a.Cause = CauseRefused
+		}
 		return a, false
 	}
 	if ctx.Err() != nil {
@@ -390,14 +435,14 @@ func dialCandidate(ctx context.Context, s settings, c candidate, port uint16) (A
 		a.Outcome, a.Reason = contextOutcome(ctx)
 		return a, false
 	}
-	if err := verifyPeer(conn.RemoteAddr(), c, a.Port); err != nil {
+	if err := verifyPeer(conn.RemoteAddr(), c, t.port); err != nil {
 		_ = conn.Close()
 		a.Outcome, a.Reason = OutcomePeerMismatch, err.Error()
 		return a, false
 	}
-	a.Outcome, a.Reason = OutcomeHandedOver, "peer verified; handed to the continuation"
-	stop := s.handover(ctx, conn)
-	return a, stop
+	res := s.handover(ctx, conn, t.sni)
+	a.Outcome, a.Reason, a.TLS = res.Outcome, res.Reason, res.TLS
+	return a, res.Stop
 }
 
 // verifyPeer checks that the connected peer is the authorized address, port and scope. Go
